@@ -1,0 +1,77 @@
+name: Compiler le mod
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      test_serveur:
+        description: "Demarrer un serveur de test (vaut acceptation de l EULA Minecraft)"
+        type: boolean
+        default: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - name: Decompresser le projet
+        run: |
+          if [ -f gods-legends.zip ]; then unzip -oq gods-legends.zip; fi
+      - name: Compiler
+        run: |
+          set -o pipefail
+          if [ -d gods-legends ]; then cd gods-legends; fi
+          chmod +x gradlew
+          ./gradlew build --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Verifier le contenu du jar
+        run: |
+          if [ -d gods-legends ]; then cd gods-legends; fi
+          jar=$(ls build/libs/godslegends-*.jar | head -n 1)
+          unzip -Z1 "$jar" | LC_ALL=C sort > present.txt
+          (cd src/main/resources && find . -type f | sed 's|^./||') > attendu.txt
+          (cd src && find main/java client/java -name '*.java' | sed -E 's#^(main|client)/java/##; s#\.java$#.class#') >> attendu.txt
+          LC_ALL=C sort -o attendu.txt attendu.txt
+          manquants=$(LC_ALL=C comm -23 attendu.txt present.txt)
+          if [ -n "$manquants" ]; then
+            echo "Fichiers absents du jar :"; echo "$manquants"; exit 1
+          fi
+          echo "$(wc -l < attendu.txt) fichiers attendus, tous presents dans $jar"
+      - name: Recuperer le jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: mod-gods-legends
+          path: '**/build/libs/*.jar'
+          if-no-files-found: error
+      - name: Test de demarrage du serveur
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_serveur }}
+        run: |
+          if [ -d gods-legends ]; then cd gods-legends; fi
+          mkdir -p run
+          echo "eula=true" > run/eula.txt
+          log="$GITHUB_WORKSPACE/serveur.log"
+          ./gradlew runServer > "$log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 120); do
+            if grep -q 'Done (' "$log"; then break; fi
+            if ! kill -0 $pid 2>/dev/null; then break; fi
+            sleep 5
+          done
+          kill $pid 2>/dev/null || true
+          if ! grep -q 'Done (' "$log"; then echo "Le serveur n a pas demarre"; tail -n 60 "$log"; exit 1; fi
+          if grep -iE '(error|exception|couldn.t|failed).*godslegends' "$log"; then exit 1; fi
+          echo "Serveur demarre sans erreur du mod."
+      - name: Journal du serveur de test
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.test_serveur }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: journal-serveur
+          path: serveur.log
+          if-no-files-found: ignore
+      - name: Journal en cas d'erreur
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: journal-erreurs
+          path: build.log
